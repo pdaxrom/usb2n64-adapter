@@ -1,5 +1,8 @@
 cmake_minimum_required(VERSION 3.12)
 
+# Copy program to ram during boot
+set(PICO_COPY_TO_RAM 1)
+
 # Check for custom cross environment settings
 if(EXISTS $ENV{HOME}/cross-env.cmake)
   message(STATUS "Custom cross environment detected")
@@ -29,6 +32,8 @@ target_sources(usb2n64_adapter PUBLIC
 # Make sure TinyUSB can find tusb_config.h
 target_include_directories(usb2n64_adapter PUBLIC
         ${CMAKE_CURRENT_LIST_DIR})
+
+target_compile_options(usb2n64_adapter PRIVATE -Wall -Wextra)
 
 target_link_libraries(usb2n64_adapter PUBLIC pico_stdlib pico_multicore hardware_pio hardware_dma hardware_flash tinyusb_host tinyusb_board)
 

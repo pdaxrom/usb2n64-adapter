@@ -2,15 +2,9 @@
 #define _HID_APP_H_
 
 /*--------------------------------------------------------------------
- * KEYCODE to Ascii Conversion
- *  Expand to array of [128][2] (ascii without shift, ascii with shift)
- *
- * Usage: example to convert ascii from keycode (key) and shift modifier (shift).
- * Here we assume key < 128 ( printable )
- *
- *  uint8_t const conv_table[128][2] =  { HID_KEYCODE_TO_ASCII };
- *  char ch = shift ? conv_table[chr][1] : conv_table[chr][0];
- *
+ * USB HID Usage ID (0..255) to N64 Randnet Keyboard Matrix Scancode
+ *  Expand to uint16_t[256] mapping USB HID keyboard keycodes to Randnet
+ *  keycodes (0 = unmapped, 0xFFFF = HOME key).
  *--------------------------------------------------------------------*/
 #define HID_KEYCODE_TO_RANDNET    \
     0      , /* 0x00 */ \

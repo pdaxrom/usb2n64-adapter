@@ -1,6 +1,9 @@
 #ifndef _HID_PARSER_H_
 #define _HID_PARSER_H_
 
+#include <stdbool.h>
+#include <stdint.h>
+
 #define MAX_REPORT_ITEMS	32
 
 typedef struct {
@@ -30,7 +33,6 @@ typedef struct {
     uint8_t                     bit_size;
     uint8_t                     item_type;
     uint16_t                    item_flags;
-//    hid_collection_path_t*      collection_path;
     hid_report_item_attributes_t attributes;
 } hid_report_item_t;
 
@@ -41,17 +43,13 @@ typedef struct {
 
     uint8_t   num_items;
     hid_report_item_t	item[MAX_REPORT_ITEMS];
-
-  // TODO still use the endpoint size for now
-//  uint8_t in_len;      // length of IN report
-//  uint8_t out_len;     // length of OUT report
 } hid_report_info_t;
 
 uint8_t hid_parse_report_descriptor(hid_report_info_t* report_info_arr, uint8_t arr_count, uint8_t const* desc_report, uint16_t desc_len);
 
-bool hid_parse_find_item_by_page(hid_report_info_t* report_info_arr, uint8_t type, uint16_t page, const hid_report_item_t **item);
-bool hid_parse_find_item_by_usage(hid_report_info_t* report_info_arr, uint8_t type, uint16_t usage, const hid_report_item_t **item);
-bool hid_parse_find_bit_item_by_page(hid_report_info_t* report_info_arr, uint8_t type, uint16_t page, uint8_t bit, const hid_report_item_t **item);
-bool hid_parse_get_item_value(const hid_report_item_t *item, const uint8_t *report, uint8_t len, int32_t *value);
+bool hid_parse_find_item_by_page(const hid_report_info_t* report_info, uint8_t type, uint16_t page, const hid_report_item_t **item);
+bool hid_parse_find_item_by_usage(const hid_report_info_t* report_info, uint8_t type, uint16_t page, uint16_t usage, const hid_report_item_t **item);
+bool hid_parse_find_bit_item_by_page(const hid_report_info_t* report_info, uint8_t type, uint16_t page, uint8_t bit, const hid_report_item_t **item);
+bool hid_parse_get_item_value(const hid_report_item_t *item, const uint8_t *report, uint16_t len, int32_t *value);
 
 #endif

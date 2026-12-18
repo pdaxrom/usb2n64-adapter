@@ -23,11 +23,14 @@
  *
  */
 
+#include <string.h>
+
 #include "bsp/board.h"
 #include "tusb.h"
 
 #include "hid_parser.h"
 #include "hid_app.h"
+#include "input_state.h"
 
 //--------------------------------------------------------------------+
 // MACRO TYPEDEF CONSTANT ENUM DECLARATION
@@ -37,7 +40,7 @@
 
 static uint16_t const keycode2randnet[256] =  { HID_KEYCODE_TO_RANDNET };
 
-// Each HID instance can has multiple reports
+// Each HID instance can have multiple reports
 static struct
 {
   uint8_t report_count;
@@ -77,6 +80,7 @@ typedef struct {
 } mouse_items_t;
 
 static gamepad_items_t gamepad_items;
+static xpad_controller_t gamepad_old_info;
 static bool gamepad_inited;
 
 static mouse_items_t mouse_items;
@@ -87,14 +91,6 @@ static bool keyboard_inited;
 static void process_kbd_boot_report(hid_keyboard_report_t const *report);
 static void process_mouse_boot_report(hid_mouse_report_t const * report);
 static void process_generic_report(uint8_t dev_addr, uint8_t instance, uint8_t const* report, uint16_t len);
-
-extern void enable_keyboard(void);
-extern void update_keys(uint16_t keys[3], bool error, bool home);
-
-extern void enable_mouse(void);
-extern void update_mouse(uint8_t buttons, int8_t x, int8_t y, int8_t wheel, int8_t acpan);
-
-extern void enable_hid_gamepad(void);
 
 void hid_app_task(void)
 {
@@ -114,12 +110,18 @@ void tuh_hid_mount_cb(uint8_t dev_addr, uint8_t instance, uint8_t const* desc_re
 {
   printf("HID device address = %d, instance = %d is mounted\r\n", dev_addr, instance);
 
+  if (instance >= CFG_TUH_HID) {
+    printf("HID instance %u exceeds CFG_TUH_HID (%u)\r\n", instance, CFG_TUH_HID);
+    return;
+  }
+
   // Interface protocol (hid_interface_protocol_enum_t)
   const char* protocol_str[] = { "None", "Keyboard", "Mouse" };
   uint8_t const itf_protocol = tuh_hid_interface_protocol(dev_addr, instance);
   uint8_t const protocol_mode = tuh_hid_get_protocol(dev_addr, instance);
+  const char* proto_name = (itf_protocol < TU_ARRAY_SIZE(protocol_str)) ? protocol_str[itf_protocol] : "Unknown";
 
-  printf("HID Interface Protocol = %s\r\n", protocol_str[itf_protocol]);
+  printf("HID Interface Protocol = %s\r\n", proto_name);
   printf("HID Interface Mode     = %s\r\n", protocol_mode ? "Report" : "Boot");
 
   if (protocol_mode == HID_PROTOCOL_BOOT && itf_protocol == HID_ITF_PROTOCOL_KEYBOARD) {
@@ -132,13 +134,15 @@ void tuh_hid_mount_cb(uint8_t dev_addr, uint8_t instance, uint8_t const* desc_re
     gamepad_inited = false;
     mouse_inited = false;
     keyboard_inited = false;
+    memset(&gamepad_old_info, 0, sizeof(gamepad_old_info));
 
     if (itf_protocol == HID_ITF_PROTOCOL_KEYBOARD) {
-	printf("Enable keyboard\n");
-	enable_keyboard();
+        printf("Enable keyboard\n");
+        enable_keyboard();
+        keyboard_inited = true;
     } else if (itf_protocol == HID_ITF_PROTOCOL_MOUSE) {
-	printf("Enable mouse\n");
-	enable_mouse();
+        printf("Enable mouse\n");
+        enable_mouse();
     }
   }
 
@@ -154,21 +158,37 @@ void tuh_hid_mount_cb(uint8_t dev_addr, uint8_t instance, uint8_t const* desc_re
 void tuh_hid_umount_cb(uint8_t dev_addr, uint8_t instance)
 {
   printf("HID device address = %d, instance = %d is unmounted\r\n", dev_addr, instance);
+
+  if (instance < CFG_TUH_HID) {
+    memset(&hid_info[instance], 0, sizeof(hid_info[instance]));
+  }
+  gamepad_inited = false;
+  mouse_inited = false;
+  keyboard_inited = false;
+  memset(&gamepad_old_info, 0, sizeof(gamepad_old_info));
+  disable_input_device();
 }
 
 // Invoked when received report from device via interrupt endpoint
 void tuh_hid_report_received_cb(uint8_t dev_addr, uint8_t instance, uint8_t const* report, uint16_t len)
 {
-  uint8_t const itf_protocol = tuh_hid_interface_protocol(dev_addr, instance);
+  if (instance >= CFG_TUH_HID) {
+    return;
+  }
 
+  uint8_t const itf_protocol = tuh_hid_interface_protocol(dev_addr, instance);
   uint8_t const protocol_mode = tuh_hid_get_protocol(dev_addr, instance);
 
   if (protocol_mode == HID_PROTOCOL_BOOT && itf_protocol == HID_ITF_PROTOCOL_KEYBOARD) {
       TU_LOG2("HID receive boot keyboard report\r\n");
-      process_kbd_boot_report( (hid_keyboard_report_t const*) report );
+      if (len >= sizeof(hid_keyboard_report_t)) {
+          process_kbd_boot_report( (hid_keyboard_report_t const*) report );
+      }
   } else if (protocol_mode == HID_PROTOCOL_BOOT && itf_protocol == HID_ITF_PROTOCOL_MOUSE) {
       TU_LOG2("HID receive boot mouse report\r\n");
-      process_mouse_boot_report( (hid_mouse_report_t const*) report );
+      if (len >= sizeof(hid_mouse_report_t)) {
+          process_mouse_boot_report( (hid_mouse_report_t const*) report );
+      }
   } else {
       // Generic report requires matching ReportID and contents with previous parsed report info
       process_generic_report(dev_addr, instance, report, len);
@@ -187,30 +207,46 @@ void tuh_hid_report_received_cb(uint8_t dev_addr, uint8_t instance, uint8_t cons
 
 static void process_kbd_boot_report(hid_keyboard_report_t const *report)
 {
+    static const struct {
+        uint8_t  mask;
+        uint16_t code;
+    } modifiers[] = {
+        { KEYBOARD_MODIFIER_LEFTSHIFT,  0x0E01 },
+        { KEYBOARD_MODIFIER_LEFTCTRL,   0x1107 },
+        { KEYBOARD_MODIFIER_LEFTALT,    0x1008 },
+        { KEYBOARD_MODIFIER_LEFTGUI,    0x0F07 },
+        { KEYBOARD_MODIFIER_RIGHTSHIFT, 0x0E06 },
+    };
+
     uint16_t keys[3] = { 0 };
     uint8_t pressed = 0;
     bool home = false;
 
-    if (report->modifier & KEYBOARD_MODIFIER_LEFTSHIFT)  keys[pressed++] = 0x0E01;
-    if (report->modifier & KEYBOARD_MODIFIER_LEFTCTRL)   keys[pressed++] = 0x1107;
-    if (report->modifier & KEYBOARD_MODIFIER_LEFTALT)    keys[pressed++] = 0x1008;
-    if (report->modifier & KEYBOARD_MODIFIER_LEFTGUI && pressed < 3)    keys[pressed++] = 0x0F07;
-    if (report->modifier & KEYBOARD_MODIFIER_RIGHTSHIFT && pressed < 3) keys[pressed++] = 0x0E06;
-
-    for (uint8_t i = 0; i < 6; i++) {
-	if (report->keycode[i]) {
-	    if (keycode2randnet[report->keycode[i]] == 0xFFFF) {
-		home = true;
-	    } else {
-		if (pressed < 3) {
-		    keys[pressed] = keycode2randnet[report->keycode[i]];
-		}
-		pressed++;
-	    }
-	}
+    for (size_t i = 0; i < TU_ARRAY_SIZE(modifiers); i++) {
+        if (report->modifier & modifiers[i].mask) {
+            if (pressed < 3) {
+                keys[pressed] = modifiers[i].code;
+            }
+            pressed++;
+        }
     }
 
-    update_keys(keys, (pressed > 3) ? true : false, home);
+    for (uint8_t i = 0; i < 6; i++) {
+        uint8_t const kc = report->keycode[i];
+        if (kc != 0) {
+            uint16_t const rk = keycode2randnet[kc];
+            if (rk == 0xFFFF) {
+                home = true;
+            } else if (rk != 0) {
+                if (pressed < 3) {
+                    keys[pressed] = rk;
+                }
+                pressed++;
+            }
+        }
+    }
+
+    update_keys(keys, (pressed > 3), home);
 }
 
 //--------------------------------------------------------------------+
@@ -228,29 +264,41 @@ static void process_mouse_boot_report(hid_mouse_report_t const * report)
 // Generic Report
 //--------------------------------------------------------------------+
 
-static int32_t to_signed_value(const hid_report_item_t *item, const uint8_t *report, uint16_t len)
+static int16_t to_signed_value(const hid_report_item_t *item, const uint8_t *report, uint16_t len)
 {
     int32_t value = 0;
 
-    if (hid_parse_get_item_value(item, report, len, &value)) {
-	int32_t midval = ((item->attributes.logical.max - item->attributes.logical.min) >> 1) + 1;
-	value -= midval;
-	value <<= (16 - item->bit_size);
+    if (!hid_parse_get_item_value(item, report, len, &value)) {
+        return 0;
     }
 
-    if (value >  32767) value =  32767;
-    if (value < -32767) value = -32767;
+    int64_t const lmin = item->attributes.logical.min;
+    int64_t const lmax = item->attributes.logical.max;
+    if (lmax <= lmin) {
+        return 0;
+    }
 
-    return value;
+    if (value < lmin) value = (int32_t)lmin;
+    if (value > lmax) value = (int32_t)lmax;
+
+    int64_t const range  = lmax - lmin;
+    int64_t       scaled = (((int64_t)value - lmin) * 65534) / range - 32767;
+
+    if (scaled >  32767) scaled =  32767;
+    if (scaled < -32767) scaled = -32767;
+
+    return (int16_t)scaled;
 }
 
 static bool to_bit_value(const hid_report_item_t *item, const uint8_t *report, uint16_t len)
 {
     int32_t value = 0;
 
-    hid_parse_get_item_value(item, report, len, &value);
+    if (!hid_parse_get_item_value(item, report, len, &value)) {
+        return false;
+    }
 
-    return value ? true : false;
+    return value != 0;
 }
 
 static int8_t to_signed_value8(const hid_report_item_t *item, const uint8_t *report, uint16_t len)
@@ -261,27 +309,27 @@ static int8_t to_signed_value8(const hid_report_item_t *item, const uint8_t *rep
         value = (value > 127) ? 127 : (value < -127) ? -127 : value;
     }
 
-    return value;
+    return (int8_t)value;
 }
 
-static void mouse_setup(hid_report_info_t *info)
+static void mouse_setup(const hid_report_info_t *info)
 {
     mouse_items_t *items = &mouse_items;
     memset(items, 0, sizeof(mouse_items_t));
 
-    if (!hid_parse_find_item_by_usage(info, RI_MAIN_INPUT, HID_USAGE_DESKTOP_X, &items->x)) {
+    if (!hid_parse_find_item_by_usage(info, RI_MAIN_INPUT, HID_USAGE_PAGE_DESKTOP, HID_USAGE_DESKTOP_X, &items->x)) {
         printf("No X\n");
     }
 
-    if (!hid_parse_find_item_by_usage(info, RI_MAIN_INPUT, HID_USAGE_DESKTOP_Y, &items->y)) {
+    if (!hid_parse_find_item_by_usage(info, RI_MAIN_INPUT, HID_USAGE_PAGE_DESKTOP, HID_USAGE_DESKTOP_Y, &items->y)) {
         printf("No Y\n");
     }
 
-    if (!hid_parse_find_item_by_usage(info, RI_MAIN_INPUT, HID_USAGE_DESKTOP_WHEEL, &items->wheel)) {
+    if (!hid_parse_find_item_by_usage(info, RI_MAIN_INPUT, HID_USAGE_PAGE_DESKTOP, HID_USAGE_DESKTOP_WHEEL, &items->wheel)) {
         printf("No wheel\n");
     }
 
-    if (!hid_parse_find_item_by_usage(info, RI_MAIN_INPUT, HID_USAGE_CONSUMER_AC_PAN, &items->acpan)) {
+    if (!hid_parse_find_item_by_usage(info, RI_MAIN_INPUT, HID_USAGE_PAGE_CONSUMER, HID_USAGE_CONSUMER_AC_PAN, &items->acpan)) {
         printf("No AC PAN\n");
     }
 
@@ -306,19 +354,17 @@ static void mouse_setup(hid_report_info_t *info)
     }
 }
 
-static void process_mouse_report(hid_report_info_t *rpt_info, uint8_t const* report, uint16_t len)
+static void process_mouse_report(const hid_report_info_t *rpt_info, uint8_t const* report, uint16_t len)
 {
     mouse_items_t *items = &mouse_items;
-    int32_t value;
     uint8_t butts = 0;
     int8_t x, y, wheel, acpan;
 
     if (!mouse_inited) {
         mouse_setup(rpt_info);
         mouse_inited = true;
+        enable_mouse();
     }
-
-//    debug_dump_16(report);
 
     if (to_bit_value(items->lb, report, len)) butts |= 0x01;
     if (to_bit_value(items->rb, report, len)) butts |= 0x02;
@@ -334,28 +380,32 @@ static void process_mouse_report(hid_report_info_t *rpt_info, uint8_t const* rep
     update_mouse(butts, x, y, wheel, acpan);
 }
 
-static void gamepad_setup(hid_report_info_t *info)
+static void gamepad_setup(const hid_report_info_t *info)
 {
     gamepad_items_t *items = &gamepad_items;
     memset(items, 0, sizeof(gamepad_items_t));
 
-    if (!hid_parse_find_item_by_usage(info, RI_MAIN_INPUT, HID_USAGE_DESKTOP_X, &items->lx)) {
+    if (!hid_parse_find_item_by_usage(info, RI_MAIN_INPUT, HID_USAGE_PAGE_DESKTOP, HID_USAGE_DESKTOP_X, &items->lx)) {
         printf("No LX\n");
     }
 
-    if (!hid_parse_find_item_by_usage(info, RI_MAIN_INPUT, HID_USAGE_DESKTOP_Y, &items->ly)) {
+    if (!hid_parse_find_item_by_usage(info, RI_MAIN_INPUT, HID_USAGE_PAGE_DESKTOP, HID_USAGE_DESKTOP_Y, &items->ly)) {
         printf("No LY\n");
     }
 
-    if (!hid_parse_find_item_by_usage(info, RI_MAIN_INPUT, HID_USAGE_DESKTOP_RZ, &items->rx)) {
-        printf("No RX\n");
+    if (!hid_parse_find_item_by_usage(info, RI_MAIN_INPUT, HID_USAGE_PAGE_DESKTOP, HID_USAGE_DESKTOP_Z, &items->rx)) {
+        if (!hid_parse_find_item_by_usage(info, RI_MAIN_INPUT, HID_USAGE_PAGE_DESKTOP, HID_USAGE_DESKTOP_RX, &items->rx)) {
+            printf("No RX\n");
+        }
     }
 
-    if (!hid_parse_find_item_by_usage(info, RI_MAIN_INPUT, HID_USAGE_DESKTOP_Z, &items->ry)) {
-        printf("No RY\n");
+    if (!hid_parse_find_item_by_usage(info, RI_MAIN_INPUT, HID_USAGE_PAGE_DESKTOP, HID_USAGE_DESKTOP_RZ, &items->ry)) {
+        if (!hid_parse_find_item_by_usage(info, RI_MAIN_INPUT, HID_USAGE_PAGE_DESKTOP, HID_USAGE_DESKTOP_RY, &items->ry)) {
+            printf("No RY\n");
+        }
     }
 
-    if (!hid_parse_find_item_by_usage(info, RI_MAIN_INPUT, HID_USAGE_DESKTOP_HAT_SWITCH, &items->hat)) {
+    if (!hid_parse_find_item_by_usage(info, RI_MAIN_INPUT, HID_USAGE_PAGE_DESKTOP, HID_USAGE_DESKTOP_HAT_SWITCH, &items->hat)) {
         printf("No HAT\n");
     }
 
@@ -408,9 +458,8 @@ static void gamepad_setup(hid_report_info_t *info)
     }
 }
 
-static void process_gamepad_report(hid_report_info_t *rpt_info, uint8_t const* report, uint16_t len)
+static void process_gamepad_report(const hid_report_info_t *rpt_info, uint8_t const* report, uint16_t len)
 {
-    static xpad_controller_t old_info;
     xpad_controller_t info;
     gamepad_items_t *items = &gamepad_items;
     int32_t value;
@@ -422,35 +471,41 @@ static void process_gamepad_report(hid_report_info_t *rpt_info, uint8_t const* r
         enable_hid_gamepad();
     }
 
-//    debug_dump_16(report);
-
     memset(&info, 0, sizeof(xpad_controller_t));
 
-    if (to_bit_value(items->a, report, len))  info.buttons |= XPAD_PAD_A;
-    if (to_bit_value(items->b, report, len))  info.buttons |= XPAD_PAD_B;
-    if (to_bit_value(items->x, report, len))  info.buttons |= XPAD_PAD_X;
-    if (to_bit_value(items->y, report, len))  info.buttons |= XPAD_PAD_Y;
-    if (to_bit_value(items->lb, report, len)) info.buttons |= XPAD_PAD_LB;
-    if (to_bit_value(items->rb, report, len)) info.buttons |= XPAD_PAD_RB;
-    if (to_bit_value(items->start, report, len)) info.buttons |= XPAD_START;
+    if (to_bit_value(items->a, report, len))      info.buttons |= XPAD_PAD_A;
+    if (to_bit_value(items->b, report, len))      info.buttons |= XPAD_PAD_B;
+    if (to_bit_value(items->x, report, len))      info.buttons |= XPAD_PAD_X;
+    if (to_bit_value(items->y, report, len))      info.buttons |= XPAD_PAD_Y;
+    if (to_bit_value(items->lb, report, len))     info.buttons |= XPAD_PAD_LB;
+    if (to_bit_value(items->rb, report, len))     info.buttons |= XPAD_PAD_RB;
+    if (to_bit_value(items->start, report, len))  info.buttons |= XPAD_START;
     if (to_bit_value(items->select, report, len)) info.buttons |= XPAD_XLOGO;
-    if (to_bit_value(items->sl, report, len)) info.buttons |= XPAD_STICK_L;
-    if (to_bit_value(items->sr, report, len)) info.buttons |= XPAD_STICK_R;
+    if (to_bit_value(items->sl, report, len))     info.buttons |= XPAD_STICK_L;
+    if (to_bit_value(items->sr, report, len))     info.buttons |= XPAD_STICK_R;
 
     if (to_bit_value(items->lt, report, len)) info.lt = 1027; else info.lt = 0;
     if (to_bit_value(items->rt, report, len)) info.rt = 1027; else info.rt = 0;
 
-    if (hid_parse_get_item_value(items->hat, report, len, &value)) {
-//        printf("HAT = %d\n", value);
-        switch(value) {
-        case 0: info.buttons |= XPAD_HAT_UP; break;
-        case 1: info.buttons |= XPAD_HAT_UP | XPAD_HAT_RIGHT; break;
-        case 2: info.buttons |= XPAD_HAT_RIGHT; break;
-        case 3: info.buttons |= XPAD_HAT_RIGHT | XPAD_HAT_DOWN; break;
-        case 4: info.buttons |= XPAD_HAT_DOWN; break;
-        case 5: info.buttons |= XPAD_HAT_DOWN | XPAD_HAT_LEFT; break;
-        case 6: info.buttons |= XPAD_HAT_LEFT; break;
-        case 7: info.buttons |= XPAD_HAT_LEFT | XPAD_HAT_UP; break;
+    if (items->hat != NULL && hid_parse_get_item_value(items->hat, report, len, &value)) {
+        int32_t const lmin = items->hat->attributes.logical.min;
+        int32_t const lmax = items->hat->attributes.logical.max;
+        if (value >= lmin && value <= lmax) {
+            int32_t dir = value - lmin;
+            if ((lmax - lmin) == 3) {
+                dir *= 2;
+            }
+            switch (dir) {
+            case 0: info.buttons |= XPAD_HAT_UP; break;
+            case 1: info.buttons |= XPAD_HAT_UP | XPAD_HAT_RIGHT; break;
+            case 2: info.buttons |= XPAD_HAT_RIGHT; break;
+            case 3: info.buttons |= XPAD_HAT_RIGHT | XPAD_HAT_DOWN; break;
+            case 4: info.buttons |= XPAD_HAT_DOWN; break;
+            case 5: info.buttons |= XPAD_HAT_DOWN | XPAD_HAT_LEFT; break;
+            case 6: info.buttons |= XPAD_HAT_LEFT; break;
+            case 7: info.buttons |= XPAD_HAT_LEFT | XPAD_HAT_UP; break;
+            default: break;
+            }
         }
     }
 
@@ -459,26 +514,33 @@ static void process_gamepad_report(hid_report_info_t *rpt_info, uint8_t const* r
     info.rx =  to_signed_value(items->rx, report, len);
     info.ry = -to_signed_value(items->ry, report, len);
 
-    if (memcmp(&info, &old_info, sizeof(xpad_controller_t))) {
-        tuh_xpad_read_cb(-1, (uint8_t *) report, &info);
-        memcpy(&old_info, &info, sizeof(xpad_controller_t));
+    if (memcmp(&info, &gamepad_old_info, sizeof(xpad_controller_t))) {
+        update_gamepad(&info);
+        memcpy(&gamepad_old_info, &info, sizeof(xpad_controller_t));
     }
 }
 
-static void process_keyboard_report(hid_report_info_t *rpt_info, uint8_t const* report, uint16_t len)
+static void process_keyboard_report(const hid_report_info_t *rpt_info, uint8_t const* report, uint16_t len)
 {
+    (void) rpt_info;
+
     if (!keyboard_inited) {
         keyboard_inited = true;
+        enable_keyboard();
     }
 
-    if (len == 8) {
-	process_kbd_boot_report( (hid_keyboard_report_t const*) report );
+    if (len >= sizeof(hid_keyboard_report_t)) {
+        process_kbd_boot_report( (hid_keyboard_report_t const*) report );
     }
 }
 
 static void process_generic_report(uint8_t dev_addr, uint8_t instance, uint8_t const* report, uint16_t len)
 {
   (void) dev_addr;
+
+  if (instance >= CFG_TUH_HID || report == NULL || len == 0) {
+    return;
+  }
 
   uint8_t const rpt_count = hid_info[instance].report_count;
   hid_report_info_t* rpt_info_arr = hid_info[instance].report_info;
@@ -493,7 +555,7 @@ static void process_generic_report(uint8_t dev_addr, uint8_t instance, uint8_t c
     // Composite report, 1st byte is report ID, data starts from 2nd byte
     uint8_t const rpt_id = report[0];
 
-    // Find report id in the arrray
+    // Find report id in the array
     for(uint8_t i=0; i<rpt_count; i++)
     {
       if (rpt_id == rpt_info_arr[i].report_id )
@@ -513,29 +575,17 @@ static void process_generic_report(uint8_t dev_addr, uint8_t instance, uint8_t c
     return;
   }
 
-  // For complete list of Usage Page & Usage checkout src/class/hid/hid.h. For examples:
-  // - Keyboard                     : Desktop, Keyboard
-  // - Mouse                        : Desktop, Mouse
-  // - Gamepad                      : Desktop, Gamepad
-  // - Consumer Control (Media Key) : Consumer, Consumer Control
-  // - System Control (Power key)   : Desktop, System Control
-  // - Generic (vendor)             : 0xFFxx, xx
-
-//printf(">>>>>>>> %X %X\n", rpt_info->usage_page, rpt_info->usage);
-
   if ( rpt_info->usage_page == HID_USAGE_PAGE_DESKTOP )
   {
     switch (rpt_info->usage)
     {
       case HID_USAGE_DESKTOP_KEYBOARD:
         TU_LOG1("HID receive keyboard report\r\n");
-        // Assume keyboard follow boot report layout
         process_keyboard_report(rpt_info, report, len);
       break;
 
       case HID_USAGE_DESKTOP_MOUSE:
         TU_LOG1("HID receive mouse report\r\n");
-        // Assume mouse follow boot report layout
         process_mouse_report(rpt_info, report, len);
       break;
 

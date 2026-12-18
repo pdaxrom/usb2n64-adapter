@@ -413,9 +413,9 @@ static bool config_get_protocol(uint8_t dev_addr, tusb_control_request_t const *
 
 static bool config_get_report_desc(uint8_t dev_addr, tusb_control_request_t const * request, xfer_result_t result)
 {
-  // We can be here after SET_IDLE or SET_PROTOCOL (boot device)
+  // We can be here after SET_IDLE, SET_PROTOCOL, or GET_PROTOCOL
   // Trigger assert if result is not successful with set protocol
-  if ( request->bRequest != HID_REQ_CONTROL_SET_IDLE )
+  if ( request->bRequest != HID_REQ_CONTROL_SET_IDLE && request->bRequest != HID_REQ_CONTROL_GET_PROTOCOL )
   {
     TU_ASSERT(result == XFER_RESULT_SUCCESS);
   }
@@ -425,8 +425,12 @@ static bool config_get_report_desc(uint8_t dev_addr, tusb_control_request_t cons
   hidh_interface_t* hid_itf = get_instance(dev_addr, instance);
 
   if (hid_itf->itf_protocol != HID_ITF_PROTOCOL_NONE) {
-    uint8_t const* desc_report = usbh_get_enum_buf();
-    hid_itf->protocol_mode = desc_report[0];
+    if (request->bRequest == HID_REQ_CONTROL_GET_PROTOCOL && result == XFER_RESULT_SUCCESS) {
+      uint8_t const* desc_report = usbh_get_enum_buf();
+      hid_itf->protocol_mode = desc_report[0];
+    } else {
+      hid_itf->protocol_mode = HID_PROTOCOL_REPORT;
+    }
   }
 
   // Get Report Descriptor if possible

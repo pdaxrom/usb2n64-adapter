@@ -1,2 +1,5 @@
 build/
 .DS_Store
+CMakeLists.txt.user
+/hid_parser
+tests/test_hid_parser

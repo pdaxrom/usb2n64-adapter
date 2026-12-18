@@ -27,7 +27,7 @@ send_1:
     JMP loop
 
 send_stop:
-    SET PINDIRS, 1 [22]
+    SET PINDIRS, 1 [23]
     SET PINDIRS, 0
 public stop:
     JMP stop
