@@ -30,6 +30,7 @@
 #include "pico/stdlib.h"
 #include "pico/multicore.h"
 #include "pico/critical_section.h"
+#include "pico/bootrom.h"
 #include "hardware/clocks.h"
 #include "hardware/watchdog.h"
 #include "hardware/structs/iobank0.h"
@@ -44,6 +45,7 @@
 
 #include "n64send.pio.h"
 #include "input_state.h"
+#include "ota.h"
 
 #define USE_GPIO_IRQ
 
@@ -57,6 +59,9 @@
 
 #define FLASH_TARGET_SIZE       (32 * 1024)
 #define FLASH_TARGET_OFFSET     (PICO_FLASH_SIZE_BYTES - FLASH_TARGET_SIZE)
+
+_Static_assert(OTA_STAGING_OFFSET + OTA_MAX_IMAGE_SIZE <= FLASH_TARGET_OFFSET,
+               "OTA staging overlaps memory pak");
 
 #define N64SEND_DATA(d0, d1, b) \
     ((((uint32_t)((b) - 1u)) << 16) | (((uint32_t)(d0) & 0xFFu) << 8) | ((uint32_t)(d1) & 0xFFu))
@@ -99,6 +104,9 @@ static volatile uint8_t memory_pak_dirty_sectors = 0;
 
 static uint8_t data_block[32];
 static uint8_t memory_pak[32768];
+static uint8_t ota_tx_buf[OTA_MAX_TX_LEN];
+static uint8_t ota_rx_buf[OTA_MAX_RX_LEN];
+static uint32_t ota_saved_ints = 0;
 
 static PIO pio;
 static uint sm;
@@ -442,6 +450,40 @@ static inline void __not_in_flash_func(pio_dma_send)(uint32_t word_count)
     }
 }
 
+static inline void __not_in_flash_func(pio_dma_send_bytes)(const uint8_t *buf, uint8_t len)
+{
+    if (len == 0u || len > 32u) {
+        return;
+    }
+    uint32_t word_idx = 0u;
+    uint8_t i = 0u;
+    while ((uint8_t)(i + 1u) < len) {
+        dma_buffer[word_idx++] = N64SEND_DATA(buf[i], buf[i + 1u], 16);
+        i = (uint8_t)(i + 2u);
+    }
+    if (i < len) {
+        dma_buffer[word_idx++] = N64SEND_DATA(buf[i], 0x00, 8);
+    }
+    dma_buffer[word_idx++] = 0;
+    pio_dma_send(word_idx);
+}
+
+static bool __not_in_flash_func(read_raw_bytes)(uint8_t *buf, uint8_t count)
+{
+    for (uint8_t byte_idx = 0u; byte_idx < count; byte_idx++) {
+        uint8_t byte = 0u;
+        for (uint8_t bit = 0u; bit < 8u; bit++) {
+            wait_ticks(TICKS_1US * 2);
+            byte = (uint8_t)((byte << 1) | (gpio_get(N64_DIO_PIN) ? 1u : 0u));
+            if (!wait_next_bit()) {
+                return false;
+            }
+        }
+        buf[byte_idx] = byte;
+    }
+    return true;
+}
+
 static int __not_in_flash_func(read_data_block)(uint8_t *block)
 {
     uint8_t byte = 0;
@@ -501,6 +543,25 @@ static uint32_t __not_in_flash_func(read_command)(void)
 
         bits_read++;
 
+        if (bits_read == 8) {
+            uint8_t const extra = ota_cmd_extra_tx_bytes((uint8_t)command);
+            if (extra > 0u) {
+                if (!wait_next_bit()) {
+                    return (uint32_t)-1;
+                }
+                if (!read_raw_bytes(ota_tx_buf + 1, extra)) {
+                    return (uint32_t)-3;
+                }
+                ota_tx_buf[0] = (uint8_t)command;
+                wait_ticks(TICKS_1US * 3); // skip console stop bit
+                uint8_t const rx_len = ota_handle_command(ota_tx_buf, (uint8_t)(1u + extra), ota_rx_buf);
+                if (rx_len > 0u) {
+                    pio_dma_send_bytes(ota_rx_buf, rx_len);
+                }
+                return command;
+            }
+        }
+
         if (bits_read == 9) {
             uint32_t const cmd8 = command >> 1;
             if (cmd8 != 0x02u && cmd8 != 0x03u && cmd8 != 0x13u) {
@@ -545,6 +606,12 @@ static uint32_t __not_in_flash_func(read_command)(void)
                         dma_buffer[1] = N64SEND_DATA(s0, s1, 16);
                         dma_buffer[2] = 0;
                         pio_dma_send(3);
+                    }
+                } else if (command == OTA_CMD_GET_INFO || command == OTA_CMD_STATUS) {
+                    ota_tx_buf[0] = (uint8_t)command;
+                    uint8_t const rx_len = ota_handle_command(ota_tx_buf, 1u, ota_rx_buf);
+                    if (rx_len > 0u) {
+                        pio_dma_send_bytes(ota_rx_buf, rx_len);
                     }
                 }
 
@@ -642,6 +709,96 @@ static void __not_in_flash_func(gpio_irq_handler)(void)
     }
 }
 
+static void __not_in_flash_func(save_dirty_memory_pak)(void)
+{
+    uint8_t const dirty = memory_pak_dirty_sectors;
+    if (dirty == 0u) {
+        return;
+    }
+
+    printf("Save memory pak (sectors 0x%02X)... ", dirty);
+
+    multicore_lockout_start_blocking();
+    uint32_t const ints = save_and_disable_interrupts();
+
+    for (uint8_t sec = 0; sec < (FLASH_TARGET_SIZE / FLASH_SECTOR_SIZE); sec++) {
+        if (dirty & (1u << sec)) {
+            uint32_t const offset = FLASH_TARGET_OFFSET + (uint32_t)sec * FLASH_SECTOR_SIZE;
+            flash_range_erase(offset, FLASH_SECTOR_SIZE);
+            flash_range_program(offset, &memory_pak[sec * FLASH_SECTOR_SIZE], FLASH_SECTOR_SIZE);
+        }
+    }
+
+    memory_pak_dirty_sectors &= (uint8_t)~dirty;
+
+    restore_interrupts(ints);
+    multicore_lockout_end_blocking();
+    printf("done\n");
+}
+
+static const uint8_t *__not_in_flash_func(hal_flash_read_ptr)(uint32_t flash_offset)
+{
+    return (const uint8_t *)(XIP_BASE + flash_offset);
+}
+
+static void __not_in_flash_func(hal_flash_erase_sector)(uint32_t flash_offset)
+{
+    flash_range_erase(flash_offset, FLASH_SECTOR_SIZE);
+}
+
+static void __not_in_flash_func(hal_flash_program_sector)(uint32_t flash_offset, const uint8_t *ram_buf)
+{
+    flash_range_program(flash_offset, ram_buf, FLASH_SECTOR_SIZE);
+}
+
+static void __not_in_flash_func(hal_lock_begin)(void)
+{
+    multicore_lockout_start_blocking();
+    ota_saved_ints = save_and_disable_interrupts();
+}
+
+static void __not_in_flash_func(hal_lock_end)(void)
+{
+    restore_interrupts(ota_saved_ints);
+    multicore_lockout_end_blocking();
+}
+
+static void __not_in_flash_func(hal_pre_reboot_hook)(void)
+{
+    sleep_ms(10);
+    save_dirty_memory_pak();
+}
+
+static void __not_in_flash_func(hal_reboot_app)(void)
+{
+    watchdog_reboot(0, 0, 0);
+    while (1) {
+        tight_loop_contents();
+    }
+}
+
+static void __not_in_flash_func(hal_reboot_bootsel)(void)
+{
+    reset_usb_boot(0, 0);
+}
+
+static bool __not_in_flash_func(hal_is_mempack_dirty)(void)
+{
+    return memory_pak_dirty_sectors != 0u;
+}
+
+static const ota_hal_t rp2040_ota_hal = {
+    .flash_read_ptr       = hal_flash_read_ptr,
+    .flash_erase_sector   = hal_flash_erase_sector,
+    .flash_program_sector = hal_flash_program_sector,
+    .lock_begin           = hal_lock_begin,
+    .lock_end             = hal_lock_end,
+    .pre_reboot_hook      = hal_pre_reboot_hook,
+    .reboot_app           = hal_reboot_app,
+    .reboot_bootsel       = hal_reboot_bootsel,
+    .is_mempack_dirty     = hal_is_mempack_dirty,
+};
+
 static void __not_in_flash_func(main_loop)(void)
 {
     while (1) {
@@ -656,7 +813,9 @@ static void __not_in_flash_func(main_loop)(void)
 
         (void)read_command();
 #endif
-        if (memory_pak_dirty_sectors != 0 && !gpio_get(N64_DIO_PIN)) {
+        ota_poll();
+
+        if (!ota_is_active() && memory_pak_dirty_sectors != 0 && !gpio_get(N64_DIO_PIN)) {
             uint64_t const t_start = time_us_64();
             bool stayed_low = true;
 
@@ -668,25 +827,7 @@ static void __not_in_flash_func(main_loop)(void)
             }
 
             if (stayed_low) {
-                uint8_t const dirty = memory_pak_dirty_sectors;
-                printf("Save memory pak (sectors 0x%02X)... ", dirty);
-
-                multicore_lockout_start_blocking();
-                uint32_t const ints = save_and_disable_interrupts();
-
-                for (uint8_t sec = 0; sec < (FLASH_TARGET_SIZE / FLASH_SECTOR_SIZE); sec++) {
-                    if (dirty & (1u << sec)) {
-                        uint32_t const offset = FLASH_TARGET_OFFSET + (uint32_t)sec * FLASH_SECTOR_SIZE;
-                        flash_range_erase(offset, FLASH_SECTOR_SIZE);
-                        flash_range_program(offset, &memory_pak[sec * FLASH_SECTOR_SIZE], FLASH_SECTOR_SIZE);
-                    }
-                }
-
-                memory_pak_dirty_sectors &= (uint8_t)~dirty;
-
-                restore_interrupts(ints);
-                multicore_lockout_end_blocking();
-                printf("done\n");
+                save_dirty_memory_pak();
             }
         }
     }
@@ -768,6 +909,7 @@ int main(void)
     }
 
     critical_section_init(&input_lock);
+    ota_init(&rp2040_ota_hal);
 
     multicore_reset_core1();
     multicore_launch_core1(usb_host_process);

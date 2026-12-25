@@ -3,3 +3,4 @@ build/
 CMakeLists.txt.user
 /hid_parser
 tests/test_hid_parser
+tests/test_ota

@@ -27,6 +27,7 @@ target_sources(usb2n64_adapter PUBLIC
         ${CMAKE_CURRENT_LIST_DIR}/main.c
         ${CMAKE_CURRENT_LIST_DIR}/hid_app.c
         ${CMAKE_CURRENT_LIST_DIR}/hid_parser.c
+        ${CMAKE_CURRENT_LIST_DIR}/ota.c
         )
 
 # Make sure TinyUSB can find tusb_config.h
@@ -35,7 +36,7 @@ target_include_directories(usb2n64_adapter PUBLIC
 
 target_compile_options(usb2n64_adapter PRIVATE -Wall -Wextra)
 
-target_link_libraries(usb2n64_adapter PUBLIC pico_stdlib pico_multicore hardware_pio hardware_dma hardware_flash tinyusb_host tinyusb_board)
+target_link_libraries(usb2n64_adapter PUBLIC pico_stdlib pico_multicore pico_bootrom hardware_pio hardware_dma hardware_flash hardware_watchdog tinyusb_host tinyusb_board)
 
 pico_enable_stdio_usb(usb2n64_adapter 0)
 pico_enable_stdio_uart(usb2n64_adapter 1)
