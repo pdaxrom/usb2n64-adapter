@@ -35,10 +35,10 @@
 ## 3. Command Reference
 
 ### `0xE0` — `GET_INFO`
-Returns adapter identity, protocol version, firmware version, OTA state, limits, and status flags.
+Returns adapter identity, protocol version, firmware version, short Git commit hash, OTA state, limits, and status flags.
 
 - **TX (1 byte):** `[0xE0]`
-- **RX (16 bytes):**
+- **RX (20 bytes):**
 
 | Offset | Size | Field | Description |
 | :---: | :---: | :--- | :--- |
@@ -47,16 +47,18 @@ Returns adapter identity, protocol version, firmware version, OTA state, limits,
 | 6 | 1 | `fw_major` | Firmware major version |
 | 7 | 1 | `fw_minor` | Firmware minor version |
 | 8 | 1 | `fw_patch` | Firmware patch version |
-| 9 | 1 | `state` | Current `ota_state_t` (see Section 4) |
-| 10 | 2 | `max_image_kb` | Big-endian max firmware image size in KB (`512`) |
-| 12 | 2 | `chunk_size` | Big-endian chunk payload size in bytes (`32`) |
-| 14 | 1 | `flags` | Bitfield (see below) |
-| 15 | 1 | `crc8` | CRC-8/SMBUS over RX bytes `0..14` |
+| 9 | 4 | `git_hash` | Big-endian 32-bit short Git commit hash (8 hex digits; `0x00000000` if built without git) |
+| 13 | 1 | `state` | Current `ota_state_t` (see Section 4) |
+| 14 | 2 | `max_image_kb` | Big-endian max firmware image size in KB (`512`) |
+| 16 | 2 | `chunk_size` | Big-endian chunk payload size in bytes (`32`) |
+| 18 | 1 | `flags` | Bitfield (see below) |
+| 19 | 1 | `crc8` | CRC-8/SMBUS over RX bytes `0..18` |
 
 **`flags` bits:**
 - `0x01`: OTA update supported (`0xE1..0xE4`)
 - `0x02`: BOOTSEL reboot supported (`0xE5`)
 - `0x04`: Controller Pak has unsaved dirty sectors in RAM (will be flushed automatically before reboot)
+- `0x08`: Dirty working tree at build time (`git diff --quiet HEAD` non-zero)
 
 > **Detection note:** Standard N64 controllers do not respond to `0xE0` (SI timeout / PIF error bit `0x80`). Verify both the `"U2N64"` signature and `crc8` before treating a port as a USB2N64 adapter.
 
@@ -216,7 +218,7 @@ uint32_t ota_crc32(const uint8_t *data, size_t len) {
 
 ## 6. Recommended N64 ROM Manager Update Flow
 
-1. **Discover adapter:** For each controller port `0..3`, send `0xE0`. Check no SI error, `rx[0..4] == "U2N64"`, and `rx[15] == crc8(rx, 15)`. Display current version `rx[6].rx[7].rx[8]`.
+1. **Discover adapter:** For each controller port `0..3`, send `0xE0`. Check no SI error, `rx[0..4] == "U2N64"`, and `rx[19] == crc8(rx, 19)`. Display current version `rx[6].rx[7].rx[8]` and optional short git hash `rx[9..12]` (when non-zero; flag `rx[18] & 0x08` indicates `-dirty`).
 2. **Prepare firmware:** Load `usb2n64_adapter.bin` from SD card. Verify `512 <= size <= (max_image_kb * 1024)`. Compute `image_crc32 = crc32(bin, size)`.
 3. **Start session:** Send `0xE1` with `OTA_MAGIC`, `size`, `image_crc32`. Expect `OTA_OK`. (If `OTA_ERR_BUSY`, poll `0xE3` until not busy and retry.)
 4. **Stream chunks:** For `block_idx = 0 .. ceil(size / 32) - 1`:

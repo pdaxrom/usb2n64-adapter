@@ -30,9 +30,19 @@ target_sources(usb2n64_adapter PUBLIC
         ${CMAKE_CURRENT_LIST_DIR}/ota.c
         )
 
-# Make sure TinyUSB can find tusb_config.h
+add_custom_target(generate_git_version ALL
+        COMMAND ${CMAKE_COMMAND}
+                -DSRC_DIR=${CMAKE_CURRENT_SOURCE_DIR}
+                -DOUT_FILE=${CMAKE_CURRENT_BINARY_DIR}/generated/git_version.h
+                -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/git_version.cmake
+        BYPRODUCTS ${CMAKE_CURRENT_BINARY_DIR}/generated/git_version.h
+        )
+add_dependencies(usb2n64_adapter generate_git_version)
+
+# Make sure TinyUSB can find tusb_config.h and firmware can find git_version.h
 target_include_directories(usb2n64_adapter PUBLIC
-        ${CMAKE_CURRENT_LIST_DIR})
+        ${CMAKE_CURRENT_LIST_DIR}
+        ${CMAKE_CURRENT_BINARY_DIR}/generated)
 
 target_compile_options(usb2n64_adapter PRIVATE -Wall -Wextra)
 

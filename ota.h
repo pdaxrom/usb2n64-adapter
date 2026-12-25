@@ -13,6 +13,20 @@
 #define FW_VERSION_MINOR        1
 #define FW_VERSION_PATCH        0
 
+#if defined(__has_include)
+#if __has_include("git_version.h")
+#include "git_version.h"
+#endif
+#endif
+
+#ifndef FW_GIT_HASH
+#define FW_GIT_HASH             0x00000000u
+#endif
+
+#ifndef FW_GIT_DIRTY
+#define FW_GIT_DIRTY            0
+#endif
+
 #define OTA_PROTOCOL_VERSION    1
 #define OTA_MAGIC               0x55324E36u /* "U2N6" */
 
@@ -30,10 +44,10 @@
 #define OTA_MIN_IMAGE_SIZE      512u
 #define OTA_CHUNK_SIZE          32u
 #define OTA_MAX_TX_LEN          36u
-#define OTA_MAX_RX_LEN          16u
+#define OTA_MAX_RX_LEN          20u
 
 /* Joybus OTA command opcodes */
-#define OTA_CMD_GET_INFO        0xE0u /* TX 1,  RX 16 */
+#define OTA_CMD_GET_INFO        0xE0u /* TX 1,  RX 20 */
 #define OTA_CMD_BEGIN           0xE1u /* TX 14, RX 2  */
 #define OTA_CMD_WRITE           0xE2u /* TX 36, RX 2  */
 #define OTA_CMD_STATUS          0xE3u /* TX 1,  RX 6  */
@@ -44,6 +58,7 @@
 #define OTA_FLAG_OTA_SUPPORTED  0x01u
 #define OTA_FLAG_BOOTSEL_SUPP   0x02u
 #define OTA_FLAG_MEMPACK_DIRTY  0x04u
+#define OTA_FLAG_GIT_DIRTY      0x08u
 
 typedef enum {
     OTA_STATE_IDLE         = 0,

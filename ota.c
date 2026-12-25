@@ -50,6 +50,14 @@ static inline uint32_t OTA_RAM_FUNC(be32_get)(const uint8_t *p)
            ((uint32_t)p[3]);
 }
 
+static inline void OTA_RAM_FUNC(be32_put)(uint8_t *p, uint32_t v)
+{
+    p[0] = (uint8_t)(v >> 24);
+    p[1] = (uint8_t)(v >> 16);
+    p[2] = (uint8_t)(v >> 8);
+    p[3] = (uint8_t)(v & 0xFFu);
+}
+
 static inline uint32_t le32_get(const uint8_t *p)
 {
     return ((uint32_t)p[0])       |
@@ -191,6 +199,9 @@ uint8_t OTA_RAM_FUNC(ota_handle_command)(const uint8_t *tx, uint8_t tx_len, uint
         if (s_hal != NULL && s_hal->is_mempack_dirty != NULL && s_hal->is_mempack_dirty()) {
             flags |= OTA_FLAG_MEMPACK_DIRTY;
         }
+        if (FW_GIT_DIRTY) {
+            flags |= OTA_FLAG_GIT_DIRTY;
+        }
         rx[0] = 'U';
         rx[1] = '2';
         rx[2] = 'N';
@@ -200,12 +211,13 @@ uint8_t OTA_RAM_FUNC(ota_handle_command)(const uint8_t *tx, uint8_t tx_len, uint
         rx[6] = FW_VERSION_MAJOR;
         rx[7] = FW_VERSION_MINOR;
         rx[8] = FW_VERSION_PATCH;
-        rx[9] = (uint8_t)s_state;
-        be16_put(&rx[10], (uint16_t)(OTA_MAX_IMAGE_SIZE / 1024u));
-        be16_put(&rx[12], (uint16_t)OTA_CHUNK_SIZE);
-        rx[14] = flags;
-        rx[15] = ota_crc8(rx, 15u);
-        return 16u;
+        be32_put(&rx[9], (uint32_t)FW_GIT_HASH);
+        rx[13] = (uint8_t)s_state;
+        be16_put(&rx[14], (uint16_t)(OTA_MAX_IMAGE_SIZE / 1024u));
+        be16_put(&rx[16], (uint16_t)OTA_CHUNK_SIZE);
+        rx[18] = flags;
+        rx[19] = ota_crc8(rx, 19u);
+        return 20u;
     }
 
     case OTA_CMD_BEGIN: {

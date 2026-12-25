@@ -844,7 +844,9 @@ int main(void)
 
     board_init();
 
-    printf("USB to N64 adapter\n");
+    printf("USB to N64 adapter v%u.%u.%u (git %08lx%s)\n",
+           FW_VERSION_MAJOR, FW_VERSION_MINOR, FW_VERSION_PATCH,
+           (unsigned long)FW_GIT_HASH, FW_GIT_DIRTY ? "-dirty" : "");
 
     if (watchdog_caused_reboot()) {
         TU_LOG2("Rebooted by Watchdog!\n");

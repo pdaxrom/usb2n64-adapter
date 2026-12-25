@@ -188,7 +188,7 @@ static void stream_full_image(const uint8_t *img, uint32_t size, bool test_retry
 {
     uint32_t const img_crc = ota_crc32(img, size);
     uint16_t const total_blocks = (uint16_t)((size + OTA_CHUNK_SIZE - 1u) / OTA_CHUNK_SIZE);
-    uint8_t tx[36], rx[16];
+    uint8_t tx[36], rx[OTA_MAX_RX_LEN];
 
     build_begin(tx, OTA_MAGIC, size, img_crc);
     assert(send_cmd(tx, 14u, rx) == 2u && rx[0] == OTA_OK);
@@ -247,21 +247,30 @@ static void test_get_info(void)
 {
     reset_sim();
     uint8_t tx[1] = { OTA_CMD_GET_INFO };
-    uint8_t rx[16];
-    assert(send_cmd(tx, 1u, rx) == 16u);
+    uint8_t rx[OTA_MAX_RX_LEN];
+    uint8_t const base_flags = OTA_FLAG_OTA_SUPPORTED | OTA_FLAG_BOOTSEL_SUPP |
+                               (FW_GIT_DIRTY ? OTA_FLAG_GIT_DIRTY : 0u);
+
+    assert(send_cmd(tx, 1u, rx) == 20u);
     assert(memcmp(rx, "U2N64", 5u) == 0);
     assert(rx[5] == OTA_PROTOCOL_VERSION);
     assert(rx[6] == FW_VERSION_MAJOR);
     assert(rx[7] == FW_VERSION_MINOR);
     assert(rx[8] == FW_VERSION_PATCH);
-    assert(rx[9] == OTA_STATE_IDLE);
-    assert((((uint16_t)rx[10] << 8) | rx[11]) == 512u);
-    assert((((uint16_t)rx[12] << 8) | rx[13]) == 32u);
-    assert(rx[14] == (OTA_FLAG_OTA_SUPPORTED | OTA_FLAG_BOOTSEL_SUPP));
+
+    uint32_t const rx_hash = ((uint32_t)rx[9]  << 24) |
+                             ((uint32_t)rx[10] << 16) |
+                             ((uint32_t)rx[11] << 8)  |
+                             ((uint32_t)rx[12]);
+    assert(rx_hash == (uint32_t)FW_GIT_HASH);
+    assert(rx[13] == OTA_STATE_IDLE);
+    assert((((uint16_t)rx[14] << 8) | rx[15]) == 512u);
+    assert((((uint16_t)rx[16] << 8) | rx[17]) == 32u);
+    assert(rx[18] == base_flags);
 
     s_mempack_dirty = true;
-    assert(send_cmd(tx, 1u, rx) == 16u);
-    assert(rx[14] == (OTA_FLAG_OTA_SUPPORTED | OTA_FLAG_BOOTSEL_SUPP | OTA_FLAG_MEMPACK_DIRTY));
+    assert(send_cmd(tx, 1u, rx) == 20u);
+    assert(rx[18] == (uint8_t)(base_flags | OTA_FLAG_MEMPACK_DIRTY));
 }
 
 static void test_synthetic_multi_sector_update(void)
@@ -279,7 +288,7 @@ static void test_synthetic_multi_sector_update(void)
 static void test_error_cases(void)
 {
     reset_sim();
-    uint8_t tx[36], rx[16];
+    uint8_t tx[36], rx[OTA_MAX_RX_LEN];
 
     /* WRITE before BEGIN */
     uint8_t dummy[32] = { 0 };
