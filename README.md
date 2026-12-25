@@ -1,36 +1,49 @@
 # USB to N64 gamepad adapter
 
-This adapter allows you to use USB gamepads with Nintendo N64 console.
+This adapter allows you to use USB gamepads with a Nintendo 64 (N64) console.
 
 Features:
 
-- Support for XBOX 360 Wired, XBOX ONE, HID gamepads
-- Support for USB mouses
-- Support for USB keyboards
-- Controller (memory) pak support (saving to Raspberry Pi Pico flash on console power off)
-- Rumble pak support for XBOX 360 Wired and XBOX ONE gamepads
+- Support for Xbox 360 Wired, Xbox One, and HID gamepads
+- Support for USB mice
+- Support for USB keyboards (Randnet keyboard emulation)
+- Controller (memory) pak support (saved to Raspberry Pi Pico flash on console power off)
+- Rumble pak support for Xbox 360 Wired and Xbox One gamepads
+- Joybus firmware version query, OTA firmware updates, and remote BOOTSEL reboot (see [docs/OTA_PROTOCOL.md](docs/OTA_PROTOCOL.md))
 
 ## Build
 
 You will need:
 
 - one Raspberry Pi Pico board
-- a micro usb host OTG cable with power (OTG Y cable)
-- a cable from old N64 controller or an extension cable cord for N64 controller
-- one of supported gamepads
-- a power supply for Raspberry Pi Pico
+- a Micro-USB host OTG cable with power (OTG Y cable)
+- a cable from an old N64 controller or an N64 controller extension cable
+- one of the supported USB gamepads, mice, or keyboards
+- a power supply for the Raspberry Pi Pico
 
-Cut the cable from the old gamepad or extension cable, strip the white (data) and black (ground) wires. Red (power) cut off - it is not needed. Solder the cable to the Raspberry Pi Pico board - black wire (ground) to the GND pad, white wire (N64 controller data) to the GP14 pad. Flash the adapter firmware to the board.
+Cut the cable from the old gamepad or extension cable, strip the white (data) and black (ground) wires. Cut off the red (power) wire — it is not needed. Solder the cable to the Raspberry Pi Pico board: black wire (ground) to the `GND` pad, white wire (N64 controller data) to the `GP14` pad. Flash the adapter firmware to the board.
+
+> **Note:** Wire colors can vary on third-party N64 extension cables — verify the Data and GND pins with a multimeter before soldering.
+
+Optional 3D-printable enclosure STL files are available in the [case/](case/) directory.
 
 ## Usage
 
-Build or download firmware from release, upload to the Raspberry Pi Pico.
+Build or download the firmware (`.uf2`) from releases and upload it to the Raspberry Pi Pico.
 
-Connect the board cable to the N64 and connect the OTG Y cable to the board. Connect the gamepad to the USB host port of the OTG Y cable. Connect the OTG Y cable to a power supply.
+Connect the board cable to the N64 and connect the OTG Y cable to the board. Connect the USB device to the USB host port of the OTG Y cable, and connect the OTG Y cable to a power supply.
 
 Turn on your game console.
 
-On xbox gamepads, the xbox button turns on the rumble pak (fast blinking of the on-board LED). The controller pak is saved automatically when the console is turned off.
+On Xbox gamepads, the Xbox button toggles the Rumble Pak on and off (fast blinking of the on-board LED indicates Rumble Pak mode). Controller Pak data is saved automatically when the console is turned off — keep the Pico powered for about 1 second after powering off the N64 so dirty sectors finish flushing to flash.
+
+## Firmware Updates (Joybus OTA)
+
+Starting from firmware `1.1.0`, a compatible N64 ROM manager or homebrew utility can query the adapter version and short Git commit hash, reboot into USB BOOTSEL mode, and update the firmware directly over the Joybus port.
+
+- Use the raw binary image `usb2n64_adapter.bin` (not `.uf2` or `.elf`).
+- Updates are written to a staging slot (`0x080000`), validated (RP2040 `boot2` CRC-32, vector table, and full IEEE CRC-32), copied to the active slot, verified, and booted automatically. Controller Pak data at `0x1F8000` is preserved.
+- Full protocol specification: [docs/OTA_PROTOCOL.md](docs/OTA_PROTOCOL.md).
 
 ## Photos
 
