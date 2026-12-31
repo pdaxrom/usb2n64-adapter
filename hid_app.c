@@ -36,13 +36,17 @@
 // MACRO TYPEDEF CONSTANT ENUM DECLARATION
 //--------------------------------------------------------------------+
 
-#define MAX_REPORT  4
+#define MAX_REPORT  8
 
 static uint16_t const keycode2randnet[256] =  { HID_KEYCODE_TO_RANDNET };
 
 // Each HID instance can have multiple reports
 static struct
 {
+  bool mounted;
+  bool has_keyboard;
+  bool has_mouse;
+  bool has_gamepad;
   uint8_t report_count;
   hid_report_info_t report_info[MAX_REPORT];
 } hid_info[CFG_TUH_HID];
@@ -101,6 +105,23 @@ void hid_app_task(void)
 // TinyUSB Callbacks
 //--------------------------------------------------------------------+
 
+static void update_hid_capabilities(void)
+{
+  bool any_kbd = false;
+  bool any_mouse = false;
+  bool any_gamepad = false;
+
+  for (uint8_t i = 0; i < CFG_TUH_HID; i++) {
+    if (hid_info[i].mounted) {
+      any_kbd     = any_kbd     || hid_info[i].has_keyboard;
+      any_mouse   = any_mouse   || hid_info[i].has_mouse;
+      any_gamepad = any_gamepad || hid_info[i].has_gamepad;
+    }
+  }
+
+  set_hid_capabilities(any_kbd, any_mouse, any_gamepad);
+}
+
 // Invoked when device with hid interface is mounted
 // Report descriptor is also available for use. tuh_hid_parse_report_descriptor()
 // can be used to parse common/simple enough descriptor.
@@ -124,27 +145,50 @@ void tuh_hid_mount_cb(uint8_t dev_addr, uint8_t instance, uint8_t const* desc_re
   printf("HID Interface Protocol = %s\r\n", proto_name);
   printf("HID Interface Mode     = %s\r\n", protocol_mode ? "Report" : "Boot");
 
+  memset(&hid_info[instance], 0, sizeof(hid_info[instance]));
+  hid_info[instance].mounted = true;
+
   if (protocol_mode == HID_PROTOCOL_BOOT && itf_protocol == HID_ITF_PROTOCOL_KEYBOARD) {
-    enable_keyboard();
+    hid_info[instance].has_keyboard = true;
   } else if (protocol_mode == HID_PROTOCOL_BOOT && itf_protocol == HID_ITF_PROTOCOL_MOUSE) {
-    enable_mouse();
+    hid_info[instance].has_mouse = true;
   } else {
-    hid_info[instance].report_count = hid_parse_report_descriptor(hid_info[instance].report_info, MAX_REPORT, desc_report, desc_len);
-    printf("HID has %u reports \r\n", hid_info[instance].report_count);
-    gamepad_inited = false;
-    mouse_inited = false;
-    keyboard_inited = false;
-    memset(&gamepad_old_info, 0, sizeof(gamepad_old_info));
+    uint8_t const rpt_count = hid_parse_report_descriptor(hid_info[instance].report_info, MAX_REPORT, desc_report, desc_len);
+    hid_info[instance].report_count = rpt_count;
+    printf("HID has %u reports \r\n", rpt_count);
+
+    for (uint8_t r = 0; r < rpt_count; r++) {
+      hid_report_info_t const *ri = &hid_info[instance].report_info[r];
+      if (ri->usage_page == HID_USAGE_PAGE_DESKTOP) {
+        if (ri->usage == HID_USAGE_DESKTOP_KEYBOARD) {
+          hid_info[instance].has_keyboard = true;
+        } else if (ri->usage == HID_USAGE_DESKTOP_MOUSE) {
+          hid_info[instance].has_mouse = true;
+        } else if (ri->usage == HID_USAGE_DESKTOP_GAMEPAD || ri->usage == HID_USAGE_DESKTOP_JOYSTICK) {
+          hid_info[instance].has_gamepad = true;
+        }
+      }
+    }
 
     if (itf_protocol == HID_ITF_PROTOCOL_KEYBOARD) {
-        printf("Enable keyboard\n");
-        enable_keyboard();
-        keyboard_inited = true;
+      hid_info[instance].has_keyboard = true;
     } else if (itf_protocol == HID_ITF_PROTOCOL_MOUSE) {
-        printf("Enable mouse\n");
-        enable_mouse();
+      hid_info[instance].has_mouse = true;
     }
   }
+
+  if (hid_info[instance].has_keyboard) {
+    keyboard_inited = false;
+  }
+  if (hid_info[instance].has_mouse) {
+    mouse_inited = false;
+  }
+  if (hid_info[instance].has_gamepad) {
+    gamepad_inited = false;
+    memset(&gamepad_old_info, 0, sizeof(gamepad_old_info));
+  }
+
+  update_hid_capabilities();
 
   // request to receive report
   // tuh_hid_report_received_cb() will be invoked when report is available
@@ -160,13 +204,20 @@ void tuh_hid_umount_cb(uint8_t dev_addr, uint8_t instance)
   printf("HID device address = %d, instance = %d is unmounted\r\n", dev_addr, instance);
 
   if (instance < CFG_TUH_HID) {
+    if (hid_info[instance].has_keyboard) {
+      keyboard_inited = false;
+    }
+    if (hid_info[instance].has_mouse) {
+      mouse_inited = false;
+    }
+    if (hid_info[instance].has_gamepad) {
+      gamepad_inited = false;
+      memset(&gamepad_old_info, 0, sizeof(gamepad_old_info));
+    }
     memset(&hid_info[instance], 0, sizeof(hid_info[instance]));
   }
-  gamepad_inited = false;
-  mouse_inited = false;
-  keyboard_inited = false;
-  memset(&gamepad_old_info, 0, sizeof(gamepad_old_info));
-  disable_input_device();
+
+  update_hid_capabilities();
 }
 
 // Invoked when received report from device via interrupt endpoint
@@ -215,7 +266,10 @@ static void process_kbd_boot_report(hid_keyboard_report_t const *report)
         { KEYBOARD_MODIFIER_LEFTCTRL,   0x1107 },
         { KEYBOARD_MODIFIER_LEFTALT,    0x1008 },
         { KEYBOARD_MODIFIER_LEFTGUI,    0x0F07 },
+        { KEYBOARD_MODIFIER_RIGHTCTRL,  0x1107 },
         { KEYBOARD_MODIFIER_RIGHTSHIFT, 0x0E06 },
+        { KEYBOARD_MODIFIER_RIGHTALT,   0x1008 },
+        { KEYBOARD_MODIFIER_RIGHTGUI,   0x0F07 },
     };
 
     uint16_t keys[3] = { 0 };
@@ -363,7 +417,6 @@ static void process_mouse_report(const hid_report_info_t *rpt_info, uint8_t cons
     if (!mouse_inited) {
         mouse_setup(rpt_info);
         mouse_inited = true;
-        enable_mouse();
     }
 
     if (to_bit_value(items->lb, report, len)) butts |= 0x01;
@@ -467,8 +520,6 @@ static void process_gamepad_report(const hid_report_info_t *rpt_info, uint8_t co
     if (!gamepad_inited) {
         gamepad_setup(rpt_info);
         gamepad_inited = true;
-
-        enable_hid_gamepad();
     }
 
     memset(&info, 0, sizeof(xpad_controller_t));
@@ -526,7 +577,6 @@ static void process_keyboard_report(const hid_report_info_t *rpt_info, uint8_t c
 
     if (!keyboard_inited) {
         keyboard_inited = true;
-        enable_keyboard();
     }
 
     if (len >= sizeof(hid_keyboard_report_t)) {

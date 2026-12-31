@@ -8,9 +8,7 @@
 
 void hid_app_task(void);
 
-void enable_keyboard(void);
-void enable_mouse(void);
-void enable_hid_gamepad(void);
+void set_hid_capabilities(bool has_kbd, bool has_mouse, bool has_gamepad);
 void disable_input_device(void);
 
 void update_keys(const uint16_t keys[3], bool error, bool home);

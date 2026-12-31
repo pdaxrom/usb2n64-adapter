@@ -34,6 +34,8 @@
 #include "hardware/clocks.h"
 #include "hardware/watchdog.h"
 #include "hardware/structs/iobank0.h"
+#include "hardware/structs/ioqspi.h"
+#include "hardware/structs/sio.h"
 #include "hardware/irq.h"
 #include "hardware/structs/systick.h"
 #include "hardware/pio.h"
@@ -100,6 +102,7 @@ static volatile bool     randnet_home = false;
 static volatile uint8_t  randnet_led_status = 0;
 
 static volatile bool    use_rumble_pack = false;
+static volatile bool    composite_kbd_mouse = false;
 static volatile uint8_t memory_pak_dirty_sectors = 0;
 
 static uint8_t data_block[32];
@@ -191,6 +194,7 @@ void tuh_xpad_mount_cb(uint8_t dev_addr)
     critical_section_enter_blocking(&input_lock);
     prev_xlogo = false;
     rumble_desired = false;
+    composite_kbd_mouse = false;
     input_device = USB_XPAD;
     critical_section_exit(&input_lock);
 
@@ -234,9 +238,105 @@ static void xpad_task(void)
     }
 }
 
+static bool __no_inline_not_in_flash_func(get_bootsel_button)(void)
+{
+    const uint CS_PIN_INDEX = 1u;
+
+    uint32_t const flags = save_and_disable_interrupts();
+
+    hw_write_masked(&ioqspi_hw->io[CS_PIN_INDEX].ctrl,
+                    GPIO_OVERRIDE_LOW << IO_QSPI_GPIO_QSPI_SS_CTRL_OEOVER_LSB,
+                    IO_QSPI_GPIO_QSPI_SS_CTRL_OEOVER_BITS);
+
+    for (volatile int i = 0; i < 1000; ++i) {
+        tight_loop_contents();
+    }
+
+    bool const button_state = !(sio_hw->gpio_hi_in & (1u << CS_PIN_INDEX));
+
+    hw_write_masked(&ioqspi_hw->io[CS_PIN_INDEX].ctrl,
+                    GPIO_OVERRIDE_NORMAL << IO_QSPI_GPIO_QSPI_SS_CTRL_OEOVER_LSB,
+                    IO_QSPI_GPIO_QSPI_SS_CTRL_OEOVER_BITS);
+
+    restore_interrupts(flags);
+
+    return button_state;
+}
+
+static void bootsel_button_task(void)
+{
+    static uint32_t last_poll_ms = 0;
+    static bool last_raw = false;
+    static bool debounced = false;
+
+    if (ota_is_active()) {
+        return;
+    }
+
+    uint32_t const now = board_millis();
+    if (now - last_poll_ms < 20u) {
+        return;
+    }
+    last_poll_ms = now;
+
+    bool const raw = get_bootsel_button();
+    if (raw != last_raw) {
+        last_raw = raw;
+        return;
+    }
+
+    if (raw == debounced) {
+        return;
+    }
+    debounced = raw;
+
+    if (!debounced) {
+        return;
+    }
+
+    uint8_t new_dev = USB_UNKNOWN;
+    bool new_rumble = false;
+    bool toggled_composite = false;
+    bool toggled_rumble = false;
+
+    critical_section_enter_blocking(&input_lock);
+    if (composite_kbd_mouse) {
+        new_dev = (input_device == USB_KEYBOARD) ? USB_MOUSE : USB_KEYBOARD;
+        input_device = new_dev;
+        buttons[0] = 0;
+        buttons[1] = 0;
+        sticks[0] = 0;
+        sticks[1] = 0;
+        mouse_dx = 0;
+        mouse_dy = 0;
+        randnet_keys[0] = 0;
+        randnet_keys[1] = 0;
+        randnet_keys[2] = 0;
+        randnet_error = false;
+        randnet_home = false;
+        toggled_composite = true;
+    } else if (input_device == USB_XPAD || input_device == USB_HID_GAMEPAD) {
+        use_rumble_pack = !use_rumble_pack;
+        if (!use_rumble_pack) {
+            rumble_desired = false;
+        }
+        new_rumble = use_rumble_pack;
+        toggled_rumble = true;
+    }
+    critical_section_exit(&input_lock);
+
+    if (toggled_composite) {
+        printf("Composite mode switched to: %s\n", (new_dev == USB_MOUSE) ? "Mouse" : "Keyboard");
+    } else if (toggled_rumble) {
+        printf("Pak mode switched to: %s\n", new_rumble ? "Rumble Pak" : "Memory Pak");
+    }
+}
+
 static void led_blinking_task(void)
 {
-    const uint32_t interval_ms = use_rumble_pack ? 500 : 1000;
+    bool const fast = (composite_kbd_mouse && input_device == USB_MOUSE) ||
+                      (!composite_kbd_mouse && use_rumble_pack);
+    const uint32_t interval_ms = fast ? 500u : 1000u;
     static uint32_t start_ms = 0;
     static bool led_state = false;
 
@@ -255,6 +355,7 @@ void usb_host_process(void)
     while (1) {
         tuh_task();
 
+        bootsel_button_task();
         led_blinking_task();
 
 #if CFG_TUH_XPAD
@@ -267,53 +368,77 @@ void usb_host_process(void)
     }
 }
 
-void enable_keyboard(void)
+void set_hid_capabilities(bool has_kbd, bool has_mouse, bool has_gamepad)
 {
+    bool changed = false;
+    bool is_composite = false;
+    uint8_t active_dev = USB_UNKNOWN;
+
     critical_section_enter_blocking(&input_lock);
-    randnet_keys[0] = 0;
-    randnet_keys[1] = 0;
-    randnet_keys[2] = 0;
-    randnet_error = false;
-    randnet_home = false;
-    input_device = USB_KEYBOARD;
+    if (input_device == USB_XPAD && !has_kbd && !has_mouse && !has_gamepad) {
+        critical_section_exit(&input_lock);
+        return;
+    }
+
+    is_composite = (has_kbd && has_mouse);
+    composite_kbd_mouse = is_composite;
+
+    uint8_t next_dev = USB_UNKNOWN;
+    if (has_gamepad) {
+        next_dev = USB_HID_GAMEPAD;
+    } else if (is_composite) {
+        if (input_device == USB_KEYBOARD || input_device == USB_MOUSE) {
+            next_dev = input_device;
+        } else {
+            next_dev = USB_KEYBOARD;
+        }
+    } else if (has_kbd) {
+        next_dev = USB_KEYBOARD;
+    } else if (has_mouse) {
+        next_dev = USB_MOUSE;
+    }
+
+    if (next_dev != input_device) {
+        buttons[0] = 0;
+        buttons[1] = 0;
+        sticks[0] = 0;
+        sticks[1] = 0;
+        mouse_dx = 0;
+        mouse_dy = 0;
+        randnet_keys[0] = 0;
+        randnet_keys[1] = 0;
+        randnet_keys[2] = 0;
+        randnet_error = false;
+        randnet_home = false;
+        prev_xlogo = false;
+        rumble_desired = false;
+        input_device = next_dev;
+        changed = true;
+    }
+    active_dev = input_device;
     critical_section_exit(&input_lock);
 
-    printf("Keyboard enabled\n");
-}
-
-void enable_mouse(void)
-{
-    critical_section_enter_blocking(&input_lock);
-    buttons[0] = 0;
-    buttons[1] = 0;
-    sticks[0] = 0;
-    sticks[1] = 0;
-    mouse_dx = 0;
-    mouse_dy = 0;
-    input_device = USB_MOUSE;
-    critical_section_exit(&input_lock);
-
-    printf("Mouse enabled\n");
-}
-
-void enable_hid_gamepad(void)
-{
-    critical_section_enter_blocking(&input_lock);
-    buttons[0] = 0;
-    buttons[1] = 0;
-    sticks[0] = 0;
-    sticks[1] = 0;
-    prev_xlogo = false;
-    input_device = USB_HID_GAMEPAD;
-    critical_section_exit(&input_lock);
-
-    printf("HID gamepad enabled\n");
+    if (changed) {
+        if (is_composite) {
+            printf("HID mode: Composite Keyboard+Mouse (active: %s)\n",
+                   (active_dev == USB_MOUSE) ? "Mouse" : "Keyboard");
+        } else if (active_dev == USB_HID_GAMEPAD) {
+            printf("HID mode: Gamepad\n");
+        } else if (active_dev == USB_KEYBOARD) {
+            printf("HID mode: Keyboard\n");
+        } else if (active_dev == USB_MOUSE) {
+            printf("HID mode: Mouse\n");
+        } else {
+            printf("HID mode: None\n");
+        }
+    }
 }
 
 void disable_input_device(void)
 {
     critical_section_enter_blocking(&input_lock);
     input_device = USB_UNKNOWN;
+    composite_kbd_mouse = false;
     buttons[0] = 0;
     buttons[1] = 0;
     sticks[0] = 0;
@@ -669,22 +794,25 @@ static uint32_t __not_in_flash_func(read_command)(void)
                 randnet_led_status = (uint8_t)(command & 0xFFu);
 
                 critical_section_enter_blocking(&input_lock);
-                uint16_t const k0 = randnet_keys[0];
-                uint16_t const k1 = randnet_keys[1];
-                uint16_t const k2 = randnet_keys[2];
-                bool const err  = randnet_error;
-                bool const home = randnet_home;
+                uint8_t const dev  = input_device;
+                uint16_t const k0  = randnet_keys[0];
+                uint16_t const k1  = randnet_keys[1];
+                uint16_t const k2  = randnet_keys[2];
+                bool const err     = randnet_error;
+                bool const home    = randnet_home;
                 critical_section_exit(&input_lock);
 
-                uint8_t const status_byte = (uint8_t)((err ? 0x10u : 0x00u) | (home ? 0x01u : 0x00u));
+                if (dev == USB_KEYBOARD) {
+                    uint8_t const status_byte = (uint8_t)((err ? 0x10u : 0x00u) | (home ? 0x01u : 0x00u));
 
-                dma_buffer[0] = N64SEND_DATA((uint8_t)(k0 >> 8), (uint8_t)(k0 & 0xFFu), 16);
-                dma_buffer[1] = N64SEND_DATA((uint8_t)(k1 >> 8), (uint8_t)(k1 & 0xFFu), 16);
-                dma_buffer[2] = N64SEND_DATA((uint8_t)(k2 >> 8), (uint8_t)(k2 & 0xFFu), 16);
-                dma_buffer[3] = N64SEND_DATA(status_byte, 0, 8);
-                dma_buffer[4] = 0;
+                    dma_buffer[0] = N64SEND_DATA((uint8_t)(k0 >> 8), (uint8_t)(k0 & 0xFFu), 16);
+                    dma_buffer[1] = N64SEND_DATA((uint8_t)(k1 >> 8), (uint8_t)(k1 & 0xFFu), 16);
+                    dma_buffer[2] = N64SEND_DATA((uint8_t)(k2 >> 8), (uint8_t)(k2 & 0xFFu), 16);
+                    dma_buffer[3] = N64SEND_DATA(status_byte, 0, 8);
+                    dma_buffer[4] = 0;
 
-                pio_dma_send(5);
+                    pio_dma_send(5);
+                }
                 return command;
             }
         }
