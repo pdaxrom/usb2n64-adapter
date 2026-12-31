@@ -5,8 +5,8 @@ This adapter allows you to use USB gamepads with a Nintendo 64 (N64) console.
 Features:
 
 - Support for Xbox 360 Wired, Xbox One, and HID gamepads
-- Support for USB mice
-- Support for USB keyboards (Randnet keyboard emulation)
+- Support for USB mice and USB keyboards (Randnet keyboard emulation)
+- Support for composite USB keyboard + mouse receivers (e.g., Logitech K400+) with live mode switching via the Pico `BOOTSEL` button
 - Controller (memory) pak support (saved to Raspberry Pi Pico flash on console power off)
 - Rumble pak support for Xbox 360 Wired and Xbox One gamepads
 - Joybus firmware version query, OTA firmware updates, and remote BOOTSEL reboot (see [docs/OTA_PROTOCOL.md](docs/OTA_PROTOCOL.md))
@@ -35,7 +35,8 @@ Connect the board cable to the N64 and connect the OTG Y cable to the board. Con
 
 Turn on your game console.
 
-On Xbox gamepads, the Xbox button toggles the Rumble Pak on and off (fast blinking of the on-board LED indicates Rumble Pak mode). Controller Pak data is saved automatically when the console is turned off — keep the Pico powered for about 1 second after powering off the N64 so dirty sectors finish flushing to flash.
+- **Gamepads (Xbox / HID):** Press the Pico's on-board `BOOTSEL` button (or the Xbox button on Xbox gamepads) to toggle between Controller (Memory) Pak mode (slow LED blink, 1 s) and Rumble Pak mode (fast LED blink, 0.5 s). Controller Pak data is saved automatically when the console is turned off — keep the Pico powered for about 1 second after powering off the N64 so dirty sectors finish flushing to flash.
+- **Composite keyboard + mouse receivers (e.g., Logitech K400+):** When a single receiver exposes both a keyboard and a mouse, the adapter starts in Keyboard mode (slow LED blink, 1 s). Press the Pico's on-board `BOOTSEL` button to switch between Keyboard mode and Mouse mode (fast LED blink, 0.5 s).
 
 ## Firmware Updates (Joybus OTA)
 
